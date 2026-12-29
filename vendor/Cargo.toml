@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/wolf-host","crates/wolf-core","crates/wolf-render","crates/wolf-parsers"]
+
+[workspace.package]
+rust-version = "1.101"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+cast_possible_truncation = "warn"
+doc_markdown = "warn"
+
+# Shipping binaries (desktop, Android, web) are built for the smallest size on disk. Abort-on-panic
+# drops the unwinding tables; nothing in a shipped binary catches a panic.

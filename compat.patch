@@ -1,0 +1,442 @@
+--- a/crates/wolf-core/src/common_event.rs
++++ b/crates/wolf-core/src/common_event.rs
+@@ -183,6 +183,11 @@
+         }
+     }
+ 
++    /// Read-only search for complete menu templates in the same game.
++    pub(crate) fn definitions(&self) -> impl Iterator<Item = &CommonEventDef> {
++        self.inner.by_id.values().map(Arc::as_ref)
++    }
++
+     /// Returns the number of common events.
+     pub fn len(&self) -> usize {
+         self.inner.by_id.len()
+--- a/crates/wolf-core/src/event/tick.rs
++++ b/crates/wolf-core/src/event/tick.rs
+@@ -84,6 +84,7 @@
+         self.world.variables.frame_commands = 0;
+         self.world.basic_key_reads = BasicKeyReads::default();
+         self.world.mouse_polled = false;
++        self.world.wheel_polled = false;
+         self.sync_tile_passability(collision);
+         // A host that did not copy the last tick's command 240 into its tileset collides with it.
+         live_collision!(self, collision);
+--- /dev/null
++++ b/crates/wolf-core/src/interpreter/captions.rs
+@@ -0,0 +1,225 @@
++//! Rebuild a missing *display* string from the event which supplies a menu.
++//! No opcode is executed here. In particular we never re-run a draw, a random
++//! number, a string write, a fee or a flag, or read a label from a previous day.
++use super::*;
++
++/// Accept a run of style codes and exactly one string slot. Plain slot-only
++/// options, inline images, alignment tags and literal captions are out of scope.
++fn styled_slot(raw: &str) -> Option<(&str, VarRef)> {
++    let mut tail = raw;
++    while let Some(rest) = tail
++        .strip_prefix(r"\f[")
++        .or_else(|| tail.strip_prefix(r"\c["))
++    {
++        let (arg, after) = rest.split_once(']')?;
++        arg.parse::<u16>().ok()?;
++        tail = after;
++    }
++    let prefix = raw.get(..raw.len().checked_sub(tail.len())?)?;
++    if prefix.is_empty() {
++        return None;
++    }
++    let var = if let Some(rest) = tail.strip_prefix(r"\s[") {
++        VarRef::String(rest.strip_suffix(']')?.parse().ok()?)
++    } else {
++        VarRef::CommonSelf(
++            tail.strip_prefix(r"\cself[")?
++                .strip_suffix(']')?
++                .parse()
++                .ok()?,
++        )
++    };
++    (matches!(var, VarRef::String(_)) || var.is_string_slot()).then_some((prefix, var))
++}
++
++/// Only inspect the current menu's setup. Earlier menus may reuse a slot.
++/// A non-literal operation (copy, concatenation etc.) is not a usable default.
++fn assignments(list: &[EventCommand], slot: VarRef) -> Option<Vec<(usize, &str)>> {
++    let mut writes = Vec::new();
++    for (pc, cmd) in list.iter().enumerate().rev() {
++        if cmd.command_type == OPCODE_CHOICES {
++            break;
++        }
++        if cmd.command_type != OPCODE_STRING
++            || cmd.int_args.first().copied().map(VarRef::decode) != Some(slot)
++        {
++            continue;
++        }
++        if cmd.int_args.get(1) != Some(&0) {
++            return None;
++        }
++        if let Some(s) = cmd
++            .str_args
++            .first()
++            .map(|s| s.as_str())
++            .filter(|s| !s.trim().is_empty())
++        {
++            writes.push((pc, s));
++        }
++    }
++    Some(writes)
++}
++
++/// A plan or job can have many names. Walk up the enclosing numeric
++/// conditions, using the interpreter's own comparison and case selection.
++/// Require a single common decision tree. No "last non-empty string" rule.
++fn selected(
++    list: &CommandList,
++    mut pc: usize,
++    outer: u8,
++    scope: &Scope<'_>,
++) -> Option<(usize, bool)> {
++    let mut active = true;
++    loop {
++        let depth = list.get(pc)?.branch_depth;
++        let marker = list
++            .get(..pc)?
++            .iter()
++            .rposition(|c| c.branch_depth < depth)?;
++        let branch = list.get(marker)?;
++        if !matches!(branch.command_type, OPCODE_CASE | OPCODE_ELSE) {
++            return None;
++        }
++        pc = list.get(..marker)?.iter().rposition(|c| {
++            c.branch_depth <= branch.branch_depth
++                && !matches!(c.command_type, OPCODE_CASE | OPCODE_ELSE)
++        })?;
++        let condition = list.get(pc)?;
++        if condition.command_type != OPCODE_CONDITION
++            || condition.branch_depth != branch.branch_depth
++        {
++            return None;
++        }
++        let target = evaluate_condition(condition, scope)?;
++        active &= jump_to_case(list, pc, Some(target)) == marker.checked_add(1)?;
++        if branch.branch_depth == outer {
++            return Some((pc, active));
++        }
++        if branch.branch_depth < outer {
++            return None;
++        }
++    }
++}
++
++fn resolve<'a>(
++    list: &CommandList,
++    writes: &[(usize, &'a str)],
++    scope: &Scope<'_>,
++) -> Option<&'a str> {
++    let (_, first) = *writes.first()?;
++    if writes.iter().all(|&(_, value)| value == first) {
++        return Some(first);
++    }
++    let outer = writes
++        .iter()
++        .filter_map(|&(i, _)| list.get(i).map(|c| c.branch_depth))
++        .min()?
++        .checked_sub(1)?;
++    let mut root = None;
++    let mut answer = None;
++    for &(pc, text) in writes {
++        let (owner, active) = selected(list, pc, outer, scope)?;
++        if *root.get_or_insert(owner) != owner {
++            return None;
++        }
++        if active && *answer.get_or_insert(text) != text {
++            return None;
++        }
++    }
++    answer
++}
++
++/// An event can begin with a duplicate of another event's menu. Share a
++/// literal only for a global slot, identical header and full ordered template
++/// list, and unanimous evidence. Never borrow another event's local variables.
++fn duplicate<'a>(events: &'a CommonEvents, menu: &EventCommand, slot: VarRef) -> Option<&'a str> {
++    if !matches!(slot, VarRef::String(_)) || menu.str_args.len() < 2 {
++        return None;
++    }
++    let mut known = None;
++    for event in events.definitions() {
++        for (at, cmd) in event.commands.iter().enumerate() {
++            if cmd.command_type == OPCODE_CHOICES
++                && cmd.int_args == menu.int_args
++                && cmd.str_args == menu.str_args
++            {
++                for (_, s) in assignments(event.commands.get(..at)?, slot)? {
++                    if *known.get_or_insert(s) != s {
++                        return None;
++                    }
++                }
++            }
++        }
++    }
++    known
++}
++
++/// In a fixed-width menu a full-width gap already supplies the price gutter.
++/// Discard only redundant ASCII padding after it, leaving all style codes and
++/// the price from the source template intact.
++fn compose(prefix: &str, body: &str) -> String {
++    if let Some((left, right)) = body.split_once(r"\f[") {
++        let tight = left.trim_end_matches(' ');
++        if tight.ends_with('　') {
++            return format!(r"{prefix}{tight}\f[{right}");
++        }
++    }
++    format!("{prefix}{body}")
++}
++
++pub(super) fn choice(
++    list: &CommandList,
++    at: usize,
++    raw: &str,
++    expanded: &str,
++    scope: &Scope<'_>,
++    events: &CommonEvents,
++) -> Option<String> {
++    let (prefix, slot) = styled_slot(raw)?;
++    if expanded != prefix {
++        return None;
++    }
++    let writes = assignments(list.get(..at)?, slot)?;
++    let body = if writes.is_empty()
++        && list
++            .get(..at)?
++            .iter()
++            .all(|c| c.command_type == OPCODE_COMMENT)
++    {
++        duplicate(events, list.get(at)?, slot)?
++    } else {
++        resolve(list, &writes, scope)?
++    };
++    Some(compose(prefix, body))
++}
++
++/// Picture buttons consist of a sprite, a co-located text picture and a
++/// hit test of that sprite (124, picture property 8). Never put text on an
++/// ordinary decoration, status readout, hidden button or erased picture.
++pub(super) fn button(list: &CommandList, at: usize, scope: &Scope<'_>) -> Option<String> {
++    let label = list.get(at)?;
++    let (prefix, slot) = styled_slot(label.str_args.first()?.as_str())?;
++    let sprite = list.get(at.checked_sub(1)?)?;
++    let a = &sprite.int_args;
++    let b = &label.int_args;
++    let id = *a.get(1)?;
++    if sprite.command_type != OPCODE_PICTURE
++        || sprite.branch_depth != label.branch_depth
++        || *a.first()? & 0xff != 0
++        || *b.first()? & 0xff != 0x20
++        || id.checked_add(1)? != *b.get(1)?
++        || a.get(7..9)? != b.get(7..9)?
++        || !list.get(at..)?.iter().any(|c| {
++            c.command_type == OPCODE_VARIABLE_PLUS && c.int_args.get(1..4) == Some(&[0x4000, id, 8])
++        })
++    {
++        return None;
++    }
++    let writes = assignments(list.get(..at)?, slot)?;
++    let (pc, _) = *writes.first()?;
++    let address = *list.get(pc)?.int_args.first()?;
++    if !scope.get_string(address)?.is_empty() {
++        return None;
++    }
++    Some(compose(prefix, resolve(list, &writes, scope)?))
++}
+--- a/crates/wolf-core/src/interpreter/dispatch/prompts.rs
++++ b/crates/wolf-core/src/interpreter/dispatch/prompts.rs
+@@ -20,8 +20,10 @@
+         }
+         OPCODE_MESSAGE => show_message(cx, event, world),
+         OPCODE_CHOICES => {
+-            split_world!(world, cx => scope, map_info);
+-            let Some(prompt) = choice_prompt(command, at, &mut scope, map_info.compat) else {
++            split_world!(world, cx => scope, map_info, common_events);
++            let Some(prompt) =
++                choice_prompt(cx.commands, common_events, at, &mut scope, map_info.compat)
++            else {
+                 if let Some(frame) = event.frames.last_mut() {
+                     frame.pc = jump_to_case(cx.commands, at, None);
+                 }
+@@ -48,7 +50,7 @@
+ /// Command 101: the message is shown, and a choice that follows it at once opens with it.
+ fn show_message(cx: &Cmd<'_>, event: &mut RunningEvent, world: &mut EventWorld) -> Step {
+     let (command, at) = (cx.command, cx.at);
+-    split_world!(world, cx => scope, text_encoding, frame_step, map_info);
++    split_world!(world, cx => scope, text_encoding, frame_step, map_info, common_events);
+     let compat = map_info.compat;
+     let raw = command.str_args.first().map_or("", |s| s.as_str());
+     // the face line's number goes to system
+@@ -67,7 +69,13 @@
+     // choice window are open together.
+     if let Some(next) = cx.commands.get(at.saturating_add(1))
+         && next.command_type == OPCODE_CHOICES
+-        && let Some(prompt) = choice_prompt(next, at.saturating_add(1), &mut scope, compat)
++        && let Some(prompt) = choice_prompt(
++            cx.commands,
++            common_events,
++            at.saturating_add(1),
++            &mut scope,
++            compat,
++        )
+     {
+         if let Some(frame) = event.frames.last_mut() {
+             frame.pc = at.saturating_add(2);
+@@ -87,9 +95,15 @@
+ /// Command 111: the keys read now, or a wait for one.
+ fn key_input(cx: &Cmd<'_>, event: &mut RunningEvent, world: &mut EventWorld) -> Step {
+     let command = cx.command;
+-    split_world!(world, cx => scope, mouse_polled, basic_key_reads);
++    split_world!(world, cx => scope, mouse_polled, wheel_polled, basic_key_reads);
+     let decoded = KeyInput::decode(&command.int_args, |raw| scope.get_int(raw));
+     *mouse_polled |= decoded.as_ref().is_some_and(KeyInput::reads_mouse);
++    *wheel_polled |= matches!(
++        decoded.map(|k| k.device),
++        Some(key_input::KeyDevice::Mouse {
++            mode: key_input::MouseReadMode::Wheel
++        })
++    );
+     if let Some(key) = decoded.as_ref().filter(|key| key.reads_basic_keys()) {
+         let read = if key.wait {
+             BasicKeyRead::Waiting
+--- a/crates/wolf-core/src/interpreter/dispatch/screen.rs
++++ b/crates/wolf-core/src/interpreter/dispatch/screen.rs
+@@ -61,7 +61,16 @@
+     );
+     match command.command_type {
+         OPCODE_PICTURE => match picture_command(command, &scope, map_info.compat) {
+-            Some(picture) => {
++            Some(mut picture) => {
++                if let PictureAction::Show {
++                    source: PictureSource::Text(text),
++                    ..
++                } = &mut picture.action
++                    && text.lines.iter().all(|line| line.text.is_empty())
++                    && let Some(label) = captions::button(cx.commands, cx.at, &scope)
++                {
++                    *text = scope.picture_text(&label, map_info.compat);
++                }
+                 // A text picture takes system variable 11 as it is shown.
+                 pictures.set_text_typewriter(Typewriter {
+                     speed: scope.vars.system_var(SYSTEM_PICTURE_TEXT_SPEED),
+--- a/crates/wolf-core/src/interpreter/mod.rs
++++ b/crates/wolf-core/src/interpreter/mod.rs
+@@ -397,6 +397,7 @@
+ /// Case number of the first choice; choice `i` is case `i + 2`.
+ const FIRST_CHOICE_CASE: i32 = 2;
+ 
++mod captions;
+ mod opcodes_audio;
+ mod opcodes_control;
+ mod opcodes_database;
+@@ -605,6 +606,9 @@
+     /// start of each tick: it tells what the tick just run did, not what the
+     /// game once did.
+     pub mouse_polled: bool,
++    /// Transient input acknowledgement. A hover test does not consume the
++    /// wheel. This is deliberately absent from the save stream.
++    pub wheel_polled: bool,
+     /// The reads of the basic keys (command 123, device 0) the interpreters
+     /// made this tick, by source. Set by the interpreters, cleared by the
+     /// [`crate::EventRunner`] at the start of each tick.
+--- a/crates/wolf-core/src/interpreter/opcodes_control.rs
++++ b/crates/wolf-core/src/interpreter/opcodes_control.rs
+@@ -516,11 +516,13 @@
+ /// number past the last choice sits on the last one, a negative one on the
+ /// first, and a hidden choice is passed over for the next shown one, wrapping.
+ pub(super) fn choice_prompt(
+-    command: &EventCommand,
++    commands: &CommandList,
++    events: &CommonEvents,
+     at: usize,
+     scope: &mut Scope<'_>,
+     compat: CompatProfile,
+ ) -> Option<ChoicePrompt> {
++    let command = commands.get(at)?;
+     let header = command.int_args.first().copied().unwrap_or(0);
+     let count = usize::try_from(header & 0x0F).unwrap_or(0);
+     let initial = scope.vars.system_var(SYSTEM_INITIAL_CHOICE);
+@@ -547,7 +549,10 @@
+         // only is shown. An alignment tag alone (`<C>`) is still blank, as the Title menu
+         // relies on.
+         let with_codes = expand_values(raw.as_str(), |name, arg| scope.value(name, arg));
+-        let expanded = scope.text_lines(raw.as_str(), compat);
++        // Only the text sent to the renderer may differ. The original string
++        // controls visibility, cursor positions, cancel handling and branching.
++        let recovered = captions::choice(commands, at, raw.as_str(), &with_codes, scope, events);
++        let expanded = scope.text_lines(recovered.as_deref().unwrap_or(raw.as_str()), compat);
+         let text = expanded.plain();
+         let left_tag = with_codes.contains("<L>");
+         let visible = !with_codes
+--- a/crates/wolf-core/src/savestate/world.rs
++++ b/crates/wolf-core/src/savestate/world.rs
+@@ -250,6 +250,7 @@
+         start_requests: _,
+         events_move_during_main: _,
+         mouse_polled: _,
++        wheel_polled: _,
+         basic_key_reads: _,
+         no_clip: _,
+         text_input: _,
+--- a/crates/wolf-parsers/src/map.rs
++++ b/crates/wolf-parsers/src/map.rs
+@@ -330,8 +330,14 @@
+         } else {
+             CommandFooter::Absent
+         };
++        // Some uncompressed UTF-8 v100 maps terminate pages with NUL.
++        // They can mix NUL and standard pages. Require the corresponding
++        // map trailer. The surrounding record and EOF checks still apply.
++        let allow_zero = is_utf8
++            && version == 0x64
++            && payload.ends_with(&[0, MAP_EVENT_FOOTER_BYTE, MAP_FOOTER_BYTE]);
+         let events = (0..event_count)
+-            .map(|_| read_event(&mut p, encoding, footer))
++            .map(|_| read_event(&mut p, encoding, footer, allow_zero))
+             .collect::<ParserResult<Vec<_>>>()?;
+ 
+         let footer_byte = u8::read_le(&mut p)?;
+@@ -396,6 +402,7 @@
+     p: &mut Payload<'_>,
+     encoding: WolfEncoding,
+     footer: CommandFooter,
++    allow_zero: bool,
+ ) -> ParserResult<WolfMapEvent> {
+     expect_byte(FILE, u8::read_le(p)?, MAP_EVENT_HEADER_BYTE)?;
+     expect_u32(u32::read_le(p)?, MAP_EVENT_MAGIC)?;
+@@ -406,7 +413,7 @@
+     let page_count = read_count(p, FILE, "event page count", MAX_EVENT_PAGES)?;
+     expect_u32(u32::read_le(p)?, MAP_EVENT_PAGES_PREFIX)?;
+     let pages = (0..page_count)
+-        .map(|_| read_page(p, encoding, footer))
++        .map(|_| read_page(p, encoding, footer, allow_zero))
+         .collect::<ParserResult<Vec<_>>>()?;
+     expect_byte(FILE, u8::read_le(p)?, MAP_EVENT_FOOTER_BYTE)?;
+     Ok(WolfMapEvent {
+@@ -422,6 +429,7 @@
+     p: &mut Payload<'_>,
+     encoding: WolfEncoding,
+     footer: CommandFooter,
++    allow_zero: bool,
+ ) -> ParserResult<WolfEventPage> {
+     expect_byte(FILE, u8::read_le(p)?, PAGE_HEADER_BYTE)?;
+     let graphic_tile_id = i32::read_le(p)?;
+@@ -450,7 +458,10 @@
+     let [shadow_graphic, contact_width, contact_height] = read_bytes(p)?;
+     let mut extra_settings = vec![0u8; extra_len];
+     p.read_exact(&mut extra_settings)?;
+-    expect_byte(FILE, u8::read_le(p)?, PAGE_FOOTER_BYTE)?;
++    let end = u8::read_le(p)?;
++    if !(allow_zero && end == 0 && settings_len == BASE_PAGE_SETTINGS) {
++        expect_byte(FILE, end, PAGE_FOOTER_BYTE)?;
++    }
+     Ok(WolfEventPage {
+         graphic_tile_id,
+         graphic_name,
